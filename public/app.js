@@ -1,1193 +1,738 @@
-// Application State
+'use strict';
+
+/* ============================================================
+   JobLens — frontend application (vanilla JS, no build step)
+
+   XSS safety (audit findings C-2 / H-5):
+   Every piece of dynamic data — AI-extracted fields, user input,
+   server messages — reaches the DOM exclusively through
+   `textContent`, `value`, or attribute setters on elements built
+   with createElement / <template> clones. innerHTML is never used
+   with interpolated data anywhere in this file.
+
+   job.url is only rendered as a clickable link when it parses via
+   `new URL()` with an http:/https: protocol; anything else (e.g.
+   javascript: URIs) is shown as inert plain text.
+   ============================================================ */
+
+/* ------------------------------------------------------------
+   Constants
+   ------------------------------------------------------------ */
+
+/** Fixed status set offered in dropdowns. Unknown values from the
+    server are still rendered safely (see buildStatusSelect). */
+const STATUSES = ['To Apply', 'Applied', 'Interviewing', 'Offer', 'Rejected'];
+
+/** Maps known statuses to chip color classes; anything else falls
+    back to the neutral "status-other" style. */
+const STATUS_CLASS = {
+  'To Apply': 'status-to-apply',
+  'Applied': 'status-applied',
+  'Interviewing': 'status-interviewing',
+  'Offer': 'status-offer',
+  'Rejected': 'status-rejected',
+};
+
+const POLL_INTERVAL_MS = 4000;          // light-touch refresh cadence
+const POLL_WINDOW_MS = 120 * 1000;      // keep polling 2 min after upload/scan
+const MAX_REQ_CHIPS = 4;                // requirement chips shown per card
+
+/* ------------------------------------------------------------
+   State
+   ------------------------------------------------------------ */
+
 const state = {
   jobs: [],
-  config: {
-    screenshotFolder: '',
-    hasApiKey: false,
-    maskedApiKey: '',
-    hasGroqKey: false,
-    maskedGroqKey: ''
-  },
-  activeView: 'dashboard',
-  selectedJobId: null,
+  statusFilter: 'All',
   searchQuery: '',
-  filterStatus: 'All',
-  sortKey: 'newest',
-  isScreenshotZoomed: false
+  editingJobId: null,   // null while adding a new job
+  pollUntil: 0,         // epoch ms; poll at least until this time
+  pollTimer: null,
 };
 
-// API Endpoint URLs
-const API_BASE = window.location.origin;
-const API_JOBS = `${API_BASE}/api/jobs`;
-const API_CONFIG = `${API_BASE}/api/config`;
-const API_SCAN = `${API_BASE}/api/scan`;
-const API_UPLOAD = `${API_BASE}/api/upload`;
+/* ------------------------------------------------------------
+   Tiny DOM helpers
+   ------------------------------------------------------------ */
 
-// DOM Cache
-const DOM = {
-  // Navigation
-  navItems: document.querySelectorAll('.nav-item'),
-  views: document.querySelectorAll('.app-view'),
-  statusBadge: document.getElementById('status-badge'),
-  
-  // Search & Actions
-  searchInput: document.getElementById('search-input'),
-  btnScan: document.getElementById('btn-scan'),
-  btnUploadTrigger: document.getElementById('btn-upload-trigger'),
-  
-  // Dashboard Metrics
-  statTotal: document.getElementById('stat-total'),
-  statToApply: document.getElementById('stat-to-apply'),
-  statApplied: document.getElementById('stat-applied'),
-  statInterviewing: document.getElementById('stat-interviewing'),
-  statOffers: document.getElementById('stat-offers'),
-  recentJobsList: document.getElementById('recent-jobs-list'),
-  
-  // Funnel
-  funnelValShortlisted: document.getElementById('funnel-val-shortlisted'),
-  funnelValApplied: document.getElementById('funnel-val-applied'),
-  funnelValInterview: document.getElementById('funnel-val-interview'),
-  funnelValOffer: document.getElementById('funnel-val-offer'),
-  funnelBarApplied: document.getElementById('funnel-bar-applied'),
-  funnelBarInterview: document.getElementById('funnel-bar-interview'),
-  funnelBarOffer: document.getElementById('funnel-bar-offer'),
-  
-  // Kanban
-  kanbanColumns: document.querySelectorAll('.kanban-column'),
-  columnToApply: document.getElementById('column-to-apply'),
-  columnApplied: document.getElementById('column-applied'),
-  columnInterviewing: document.getElementById('column-interviewing'),
-  columnOffer: document.getElementById('column-offer'),
-  columnRejected: document.getElementById('column-rejected'),
-  countToApply: document.getElementById('count-to-apply'),
-  countApplied: document.getElementById('count-applied'),
-  countInterviewing: document.getElementById('count-interviewing'),
-  countOffer: document.getElementById('count-offer'),
-  countRejected: document.getElementById('count-rejected'),
+const $ = (sel, root = document) => root.querySelector(sel);
 
-  // List View
-  filterStatus: document.getElementById('filter-status'),
-  filterSort: document.getElementById('filter-sort'),
-  jobsTableBody: document.getElementById('jobs-table-body'),
-  generalSsGrid: document.getElementById('general-ss-grid'),
-
-  // Settings Forms
-  settingsApiForm: document.getElementById('settings-api-form'),
-  settingsGroqForm: document.getElementById('settings-groq-form'),
-  settingsWatcherForm: document.getElementById('settings-watcher-form'),
-  inputApiKey: document.getElementById('input-api-key'),
-  toggleKeyVisibility: document.getElementById('toggle-key-visibility'),
-  inputGroqKey: document.getElementById('input-groq-key'),
-  toggleGroqVisibility: document.getElementById('toggle-groq-visibility'),
-  inputFolderPath: document.getElementById('input-folder-path'),
-  btnManualAddTrigger: document.getElementById('btn-manual-add-trigger'),
-
-  // Detail Drawer
-  detailDrawer: document.getElementById('detail-drawer'),
-  detailDrawerOverlay: document.getElementById('detail-drawer-overlay'),
-  btnCloseDrawer: document.getElementById('btn-close-drawer'),
-  drawerCompany: document.getElementById('drawer-company'),
-  drawerTitle: document.getElementById('drawer-title'),
-  drawerStatusSelect: document.getElementById('drawer-status-select'),
-  drawerLocation: document.getElementById('drawer-location'),
-  drawerSalary: document.getElementById('drawer-salary'),
-  drawerSource: document.getElementById('drawer-source'),
-  drawerDate: document.getElementById('drawer-date'),
-  drawerUrlSection: document.getElementById('drawer-url-section'),
-  drawerUrl: document.getElementById('drawer-url'),
-  drawerSummary: document.getElementById('drawer-summary'),
-  drawerRequirements: document.getElementById('drawer-requirements'),
-  drawerNotes: document.getElementById('drawer-notes'),
-  btnSaveNotes: document.getElementById('btn-save-notes'),
-  btnDeleteJob: document.getElementById('btn-delete-job'),
-  drawerScreenshotImg: document.getElementById('drawer-screenshot-img'),
-  noScreenshotMsg: document.getElementById('no-screenshot-msg'),
-  btnZoomScreenshot: document.getElementById('btn-zoom-screenshot'),
-  tabScreenshotBtn: document.getElementById('tab-screenshot-btn'),
-  drawerTabs: document.querySelectorAll('.drawer-tab'),
-  drawerTabDetails: document.getElementById('drawer-tab-details'),
-  drawerTabScreenshot: document.getElementById('drawer-tab-screenshot'),
-
-  // Upload Modal
-  uploadModal: document.getElementById('upload-modal'),
-  btnCloseUploadModal: document.getElementById('btn-close-upload-modal'),
-  btnCancelUpload: document.getElementById('btn-cancel-upload'),
-  dragDropArea: document.getElementById('drag-drop-area'),
-  inputScreenshotFile: document.getElementById('input-screenshot-file'),
-  selectedFileInfo: document.getElementById('selected-file-info'),
-  selectedFileName: document.getElementById('selected-file-name'),
-  btnRemoveSelectedFile: document.getElementById('btn-remove-selected-file'),
-  btnSubmitUpload: document.getElementById('btn-submit-upload'),
-  uploadScreenshotForm: document.getElementById('upload-screenshot-form'),
-
-  // Manual Add Modal
-  manualAddModal: document.getElementById('manual-add-modal'),
-  btnCloseManualModal: document.getElementById('btn-close-manual-modal'),
-  btnCancelManual: document.getElementById('btn-cancel-manual'),
-  manualAddForm: document.getElementById('manual-add-form'),
-
-  // Toasts
-  toastNotification: document.getElementById('toast-notification'),
-  toastTitle: document.getElementById('toast-title'),
-  toastMessage: document.getElementById('toast-message'),
-  toastIconWrapper: document.getElementById('toast-icon-wrapper')
-};
-
-// ==========================================
-// API Operations
-// ==========================================
-
-async function fetchJobs() {
-  try {
-    const response = await fetch(API_JOBS);
-    if (!response.ok) throw new Error('Failed to fetch jobs');
-    state.jobs = await response.json();
-    renderApp();
-  } catch (error) {
-    showToast('Error', 'Failed to load job listings.', 'danger');
-    console.error(error);
-  }
+/** createElement + className + textContent in one call.
+    Text always goes through textContent — never markup. */
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
 }
 
-async function fetchConfig() {
-  try {
-    const response = await fetch(API_CONFIG);
-    if (!response.ok) throw new Error('Failed to fetch config');
-    state.config = await response.json();
-    
-    // Set settings inputs
-    DOM.inputFolderPath.value = state.config.screenshotFolder || '';
-    DOM.inputApiKey.value = state.config.maskedApiKey || '';
-    DOM.inputGroqKey.value = state.config.maskedGroqKey || '';
-    
-    updateStatusBadge();
-  } catch (error) {
-    console.error(error);
+/* ------------------------------------------------------------
+   API helpers
+   ------------------------------------------------------------ */
+
+/** fetch wrapper: parses JSON and throws Error(message) on non-2xx. */
+async function api(url, options = {}) {
+  const res = await fetch(url, options);
+  let body = null;
+  try { body = await res.json(); } catch (_) { /* non-JSON response */ }
+  if (!res.ok) {
+    const msg = (body && (body.error || body.message)) || `Request failed (${res.status})`;
+    throw new Error(msg);
   }
+  return body;
 }
 
-async function saveConfig(updates) {
+const apiJSON = (url, method, data) => api(url, {
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(data),
+});
+
+/* ------------------------------------------------------------
+   Toasts
+   ------------------------------------------------------------ */
+
+function toast(message, type = 'info', ms = 4200) {
+  const region = $('#toast-region');
+  const node = el('div', `toast toast-${type}`, message);
+  region.appendChild(node);
+  setTimeout(() => {
+    node.classList.add('leaving');
+    setTimeout(() => node.remove(), 300);
+  }, ms);
+}
+
+/* ------------------------------------------------------------
+   URL + data sanitising helpers
+   ------------------------------------------------------------ */
+
+/** Returns a normalized href only for real http(s) URLs, else null.
+    This is what keeps javascript:/data: URIs from becoming links. */
+function safeHttpUrl(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return null;
   try {
-    const response = await fetch(API_CONFIG, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates)
+    const u = new URL(raw.trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+  } catch (_) { /* not an absolute URL */ }
+  return null;
+}
+
+/** Screenshot paths come from our own server; only accept the
+    /screenshots/ prefix so a tampered record can't point elsewhere. */
+function safeScreenshotPath(raw) {
+  if (typeof raw !== 'string') return null;
+  return raw.startsWith('/screenshots/') ? raw : null;
+}
+
+/** A job is "processing" while the backend placeholder is live. */
+function isProcessing(job) {
+  return job && job.jobTitle === 'Processing...';
+}
+
+/* ------------------------------------------------------------
+   Date formatting
+   ------------------------------------------------------------ */
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return `${days}d ago`;
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+/* ------------------------------------------------------------
+   Rendering — filter tabs
+   ------------------------------------------------------------ */
+
+function renderTabs() {
+  const nav = $('#status-tabs');
+  nav.replaceChildren();
+
+  const counts = { All: state.jobs.length };
+  for (const s of STATUSES) counts[s] = 0;
+  for (const job of state.jobs) {
+    if (Object.prototype.hasOwnProperty.call(counts, job.status)) counts[job.status]++;
+  }
+
+  for (const name of ['All', ...STATUSES]) {
+    const btn = el('button', 'status-tab');
+    btn.type = 'button';
+    btn.appendChild(el('span', null, name));
+    btn.appendChild(el('span', 'count', counts[name]));
+    if (state.statusFilter === name) btn.classList.add('active');
+    btn.addEventListener('click', () => {
+      state.statusFilter = name;
+      renderTabs();
+      renderJobs();
     });
-    if (!response.ok) throw new Error('Failed to save configuration');
-    
-    const result = await response.json();
-    showToast('Success', result.message, 'success');
-    await fetchConfig();
-  } catch (error) {
-    showToast('Error', 'Failed to save configuration settings.', 'danger');
-    console.error(error);
+    nav.appendChild(btn);
   }
 }
 
-async function updateJobStatus(id, newStatus) {
-  try {
-    const response = await fetch(`${API_JOBS}/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: newStatus })
-    });
-    if (!response.ok) throw new Error('Failed to update job status');
-    
-    const updatedJob = await response.json();
-    
-    // Update local state
-    const index = state.jobs.findIndex(j => j.id === id);
-    if (index !== -1) {
-      state.jobs[index] = updatedJob;
+/* ------------------------------------------------------------
+   Rendering — job cards
+   ------------------------------------------------------------ */
+
+function visibleJobs() {
+  const q = state.searchQuery.trim().toLowerCase();
+  return state.jobs.filter((job) => {
+    if (state.statusFilter !== 'All' && job.status !== state.statusFilter) return false;
+    if (q) {
+      const hay = `${job.jobTitle || ''} ${job.company || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
     }
-    
-    // Trigger canvas confetti if moved to "Offer" status!
-    if (newStatus === 'Offer') {
-      triggerConfetti();
-      showToast('Congratulations! 🥳', `You received an offer from ${updatedJob.company}!`, 'success');
+    return true;
+  });
+}
+
+/** Builds the color-coded quick status <select> for a card. */
+function buildStatusSelect(job) {
+  const select = el('select', 'status-select');
+  const options = STATUSES.includes(job.status)
+    ? STATUSES
+    : [job.status || 'Unknown', ...STATUSES]; // unknown value stays selectable
+
+  for (const s of options) {
+    const opt = el('option', null, s);
+    opt.value = s;
+    if (s === job.status) opt.selected = true;
+    select.appendChild(opt);
+  }
+  select.classList.add(STATUS_CLASS[job.status] || 'status-other');
+
+  select.addEventListener('change', async () => {
+    const next = select.value;
+    try {
+      const updated = await apiJSON(`/api/jobs/${encodeURIComponent(job.id)}`, 'PUT', { status: next });
+      const idx = state.jobs.findIndex((j) => j.id === job.id);
+      if (idx !== -1) state.jobs[idx] = updated;
+      renderTabs();
+      renderJobs();
+      toast(`Moved to "${next}"`, 'success', 2200);
+    } catch (err) {
+      toast(`Could not update status: ${err.message}`, 'error');
+      select.value = job.status; // revert on failure
+    }
+  });
+  return select;
+}
+
+/** Small inline SVG icon for meta rows (static path strings only). */
+function metaIcon(pathD) {
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(svgNS, 'path');
+  path.setAttribute('d', pathD);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  return svg;
+}
+
+const ICONS = {
+  location: 'M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 1 1 16 0Zm-5 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
+  salary: 'M12 2v20M17 6.5C17 4.6 14.8 4 12 4s-5 .9-5 2.8 1.6 2.5 5 3.2c3.4.7 5 1.6 5 3.5s-2.2 3-5 3-5-.9-5-2.8',
+  source: 'M10 14a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 10a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
+};
+
+function buildJobCard(job) {
+  const tpl = $('#job-card-template');
+  const card = tpl.content.firstElementChild.cloneNode(true);
+  if (isProcessing(job)) card.classList.add('processing');
+
+  /* --- Thumbnail / lightbox --- */
+  const thumb = $('.card-thumb', card);
+  const img = $('img', thumb);
+  const shot = safeScreenshotPath(job.screenshotPath);
+  if (shot) {
+    img.src = shot; // attribute assignment, not HTML parsing
+    thumb.addEventListener('click', () => openLightbox(shot, job));
+    // If the file is missing on disk, fall back to the placeholder band.
+    img.addEventListener('error', () => thumb.classList.add('no-image'), { once: true });
+  } else {
+    thumb.classList.add('no-image');
+    thumb.disabled = true;
+  }
+
+  /* --- Text fields: all via textContent --- */
+  $('.card-title', card).textContent = job.jobTitle || 'Untitled Position';
+
+  const companyLine = $('.card-company', card);
+  companyLine.textContent = job.company || 'Unknown Company';
+  if (job.isJobPosting === false) {
+    companyLine.append(' ');
+    companyLine.appendChild(el('span', 'badge-notjob', 'Not a job posting'));
+  }
+
+  /* --- Meta row --- */
+  const meta = $('.card-meta', card);
+  const addMeta = (icon, text) => {
+    if (!text) return;
+    const li = el('li');
+    li.appendChild(metaIcon(icon));
+    li.appendChild(el('span', null, text));
+    meta.appendChild(li);
+  };
+  addMeta(ICONS.location, job.location);
+  addMeta(ICONS.salary, job.salary && job.salary !== 'Not specified' ? job.salary : null);
+  addMeta(ICONS.source, job.source);
+
+  /* --- Requirement chips (each item safely text-only) --- */
+  const reqs = $('.card-reqs', card);
+  const reqList = Array.isArray(job.keyRequirements) ? job.keyRequirements : [];
+  for (const r of reqList.slice(0, MAX_REQ_CHIPS)) {
+    reqs.appendChild(el('li', null, String(r)));
+  }
+  if (reqList.length > MAX_REQ_CHIPS) {
+    reqs.appendChild(el('li', 'req-more', `+${reqList.length - MAX_REQ_CHIPS} more`));
+  }
+
+  $('.card-summary', card).textContent = job.descriptionSummary || '';
+  const notes = $('.card-notes', card);
+  notes.textContent = job.notes || '';
+  if (job.notes) notes.title = job.notes;
+
+  /* --- Status quick-change --- */
+  $('.status-select-wrap', card).appendChild(buildStatusSelect(job));
+
+  /* --- Footer: date, link, actions --- */
+  $('.card-date', card).textContent = formatDate(job.dateAdded);
+  if (job.dateAdded) $('.card-date', card).title = new Date(job.dateAdded).toLocaleString();
+
+  const linkSlot = $('.card-link-slot', card);
+  const href = safeHttpUrl(job.url);
+  if (href) {
+    const a = el('a', null, 'Open posting');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    linkSlot.appendChild(a);
+  } else if (job.url) {
+    // Unsafe/unparseable URL → inert plain text, never a link.
+    linkSlot.appendChild(el('span', 'plain-url', String(job.url)));
+  }
+
+  $('.card-edit', card).addEventListener('click', () => openJobModal(job));
+  $('.card-delete', card).addEventListener('click', () => confirmDelete(job));
+
+  return card;
+}
+
+function renderJobs() {
+  const list = $('#job-list');
+  const jobs = visibleJobs();
+  list.replaceChildren(...jobs.map(buildJobCard));
+
+  const hasAny = state.jobs.length > 0;
+  $('#empty-state').hidden = hasAny;
+  $('#no-results').hidden = !hasAny || jobs.length > 0;
+}
+
+/* ------------------------------------------------------------
+   Data loading + polling
+   ------------------------------------------------------------ */
+
+async function loadJobs({ silent = false } = {}) {
+  try {
+    const jobs = await api('/api/jobs');
+    state.jobs = Array.isArray(jobs) ? jobs : [];
+    renderTabs();
+    renderJobs();
+  } catch (err) {
+    if (!silent) toast(`Could not load jobs: ${err.message}`, 'error');
+  }
+}
+
+/** Poll only while a placeholder job is still parsing, or within the
+    grace window after an upload/scan — then stop. */
+function ensurePolling() {
+  const needed = state.jobs.some(isProcessing) || Date.now() < state.pollUntil;
+  if (!needed || state.pollTimer) return;
+  state.pollTimer = setTimeout(async () => {
+    state.pollTimer = null;
+    await loadJobs({ silent: true });
+    ensurePolling();
+  }, POLL_INTERVAL_MS);
+}
+
+/** Call after upload/scan: keeps refreshing while the backend works. */
+function startPollWindow() {
+  state.pollUntil = Date.now() + POLL_WINDOW_MS;
+  ensurePolling();
+}
+
+/* ------------------------------------------------------------
+   Modal plumbing (shared open/close behavior)
+   ------------------------------------------------------------ */
+
+function openModal(backdrop) {
+  backdrop.hidden = false;
+  const focusable = backdrop.querySelector('input, select, textarea, button');
+  if (focusable) focusable.focus();
+}
+
+function closeModal(backdrop) {
+  backdrop.hidden = true;
+}
+
+function wireModal(backdrop) {
+  // Click on the dimmed backdrop (not the dialog) closes it.
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop) closeModal(backdrop);
+  });
+  for (const btn of backdrop.querySelectorAll('.modal-close')) {
+    btn.addEventListener('click', () => closeModal(backdrop));
+  }
+}
+
+/* ------------------------------------------------------------
+   Add / Edit job modal
+   ------------------------------------------------------------ */
+
+function fillStatusOptions(select, current) {
+  select.replaceChildren();
+  const options = STATUSES.includes(current) || !current
+    ? STATUSES
+    : [current, ...STATUSES];
+  for (const s of options) {
+    const opt = el('option', null, s);
+    opt.value = s;
+    select.appendChild(opt);
+  }
+  select.value = current && options.includes(current) ? current : 'To Apply';
+}
+
+function openJobModal(job = null) {
+  const backdrop = $('#job-modal');
+  const form = $('#job-form');
+  form.reset();
+  state.editingJobId = job ? job.id : null;
+
+  $('#job-modal-title').textContent = job ? 'Edit job' : 'Add job';
+  $('#job-form-submit').textContent = job ? 'Save changes' : 'Add job';
+
+  // Values are set via .value (safe), never injected as markup.
+  form.elements.jobTitle.value = job ? (job.jobTitle || '') : '';
+  form.elements.company.value = job ? (job.company || '') : '';
+  form.elements.location.value = job ? (job.location || '') : '';
+  form.elements.salary.value = job ? (job.salary || '') : '';
+  form.elements.source.value = job ? (job.source || '') : '';
+  form.elements.url.value = job ? (job.url || '') : '';
+  form.elements.descriptionSummary.value = job ? (job.descriptionSummary || '') : '';
+  form.elements.keyRequirements.value =
+    job && Array.isArray(job.keyRequirements) ? job.keyRequirements.join('\n') : '';
+  form.elements.notes.value = job ? (job.notes || '') : '';
+  fillStatusOptions(form.elements.status, job ? job.status : 'To Apply');
+
+  openModal(backdrop);
+}
+
+async function submitJobForm(e) {
+  e.preventDefault();
+  const form = $('#job-form');
+  const submitBtn = $('#job-form-submit');
+
+  const payload = {
+    jobTitle: form.elements.jobTitle.value.trim(),
+    company: form.elements.company.value.trim(),
+    location: form.elements.location.value.trim(),
+    salary: form.elements.salary.value.trim(),
+    source: form.elements.source.value.trim(),
+    url: form.elements.url.value.trim() || null,
+    status: form.elements.status.value,
+    descriptionSummary: form.elements.descriptionSummary.value.trim(),
+    keyRequirements: form.elements.keyRequirements.value
+      .split('\n').map((s) => s.trim()).filter(Boolean),
+    notes: form.elements.notes.value.trim(),
+  };
+
+  submitBtn.disabled = true;
+  try {
+    if (state.editingJobId) {
+      const updated = await apiJSON(
+        `/api/jobs/${encodeURIComponent(state.editingJobId)}`, 'PUT', payload);
+      const idx = state.jobs.findIndex((j) => j.id === state.editingJobId);
+      if (idx !== -1) state.jobs[idx] = updated;
+      toast('Job updated', 'success', 2500);
     } else {
-      showToast('Pipeline Updated', `Job moved to "${newStatus}"`, 'success');
+      const created = await apiJSON('/api/jobs/manual', 'POST', payload);
+      state.jobs.unshift(created);
+      toast('Job added', 'success', 2500);
     }
-    
-    renderApp();
-    
-    // If open in drawer, update select
-    if (state.selectedJobId === id) {
-      DOM.drawerStatusSelect.value = newStatus;
-    }
-  } catch (error) {
-    showToast('Error', 'Failed to update job status.', 'danger');
-    console.error(error);
+    renderTabs();
+    renderJobs();
+    closeModal($('#job-modal'));
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, 'error');
+  } finally {
+    submitBtn.disabled = false;
   }
 }
 
-async function saveJobNotes(id, notes) {
-  try {
-    const response = await fetch(`${API_JOBS}/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ notes })
-    });
-    if (!response.ok) throw new Error('Failed to save notes');
-    
-    const updatedJob = await response.json();
-    
-    // Update state
-    const index = state.jobs.findIndex(j => j.id === id);
-    if (index !== -1) {
-      state.jobs[index] = updatedJob;
+/* ------------------------------------------------------------
+   Delete with confirmation
+   ------------------------------------------------------------ */
+
+function confirmDelete(job) {
+  const backdrop = $('#confirm-modal');
+  // Job title placed via textContent — safe even for hostile strings.
+  $('#confirm-message').textContent =
+    `Delete "${job.jobTitle || 'Untitled Position'}" at ${job.company || 'Unknown Company'}? ` +
+    'This also removes its screenshot and cannot be undone.';
+
+  const okBtn = $('#confirm-ok');
+  const cancelBtn = $('#confirm-cancel');
+
+  // Replace buttons to drop listeners from any previous confirm.
+  const ok = okBtn.cloneNode(true);
+  const cancel = cancelBtn.cloneNode(true);
+  okBtn.replaceWith(ok);
+  cancelBtn.replaceWith(cancel);
+
+  cancel.addEventListener('click', () => closeModal(backdrop));
+  ok.addEventListener('click', async () => {
+    ok.disabled = true;
+    try {
+      const res = await api(`/api/jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' });
+      state.jobs = state.jobs.filter((j) => j.id !== job.id);
+      renderTabs();
+      renderJobs();
+      toast(res && res.message ? res.message : 'Job deleted', 'success', 2500);
+      closeModal(backdrop);
+    } catch (err) {
+      toast(`Delete failed: ${err.message}`, 'error');
+    } finally {
+      ok.disabled = false;
     }
-    
-    showToast('Saved', 'Job notes successfully updated.', 'success');
-  } catch (error) {
-    showToast('Error', 'Failed to save job notes.', 'danger');
-    console.error(error);
+  });
+
+  openModal(backdrop);
+}
+
+/* ------------------------------------------------------------
+   Lightbox
+   ------------------------------------------------------------ */
+
+function openLightbox(src, job) {
+  const box = $('#lightbox');
+  $('#lightbox-img').src = src;
+  $('#lightbox-caption').textContent =
+    [job.jobTitle, job.company].filter(Boolean).join(' — ');
+  box.hidden = false;
+}
+
+function closeLightbox() {
+  const box = $('#lightbox');
+  box.hidden = true;
+  $('#lightbox-img').removeAttribute('src');
+}
+
+/* ------------------------------------------------------------
+   Settings
+   ------------------------------------------------------------ */
+
+/** Renders "Current: <masked>" or "Not set" without any HTML injection. */
+function renderKeyStatus(target, hasKey, masked) {
+  target.replaceChildren();
+  if (hasKey) {
+    target.appendChild(el('span', 'key-set', 'Key saved'));
+    target.append(' · ');
+    target.appendChild(el('code', null, masked || '••••'));
+  } else {
+    target.appendChild(el('span', 'key-unset', 'No key saved yet'));
   }
 }
 
-async function deleteJob(id) {
-  if (!confirm('Are you sure you want to delete this job entry? This will also delete any associated screenshot file.')) {
-    return;
-  }
-  
+async function openSettings() {
+  const backdrop = $('#settings-modal');
+  const form = $('#settings-form');
+  form.reset();
   try {
-    const response = await fetch(`${API_JOBS}/${id}`, {
-      method: 'DELETE'
-    });
-    if (!response.ok) throw new Error('Failed to delete job');
-    
-    state.jobs = state.jobs.filter(j => j.id !== id);
-    showToast('Deleted', 'Job entry removed from your pipeline.', 'success');
-    
-    if (state.selectedJobId === id) {
-      closeDrawer();
+    const cfg = await api('/api/config');
+    form.elements.screenshotFolder.value = cfg.screenshotFolder || '';
+    renderKeyStatus($('#gemini-current'), cfg.hasApiKey, cfg.maskedApiKey);
+    renderKeyStatus($('#groq-current'), cfg.hasGroqKey, cfg.maskedGroqKey);
+  } catch (err) {
+    toast(`Could not load settings: ${err.message}`, 'error');
+  }
+  openModal(backdrop);
+}
+
+async function submitSettings(e) {
+  e.preventDefault();
+  const form = $('#settings-form');
+  const submitBtn = $('#settings-submit');
+
+  // Only send key fields when the user typed a new key or asked to
+  // clear one ('' clears server-side). Untouched keys are omitted.
+  const payload = { screenshotFolder: form.elements.screenshotFolder.value.trim() };
+
+  const gemini = form.elements.geminiApiKey.value.trim();
+  if (form.elements.clearGemini.checked) payload.geminiApiKey = '';
+  else if (gemini) payload.geminiApiKey = gemini;
+
+  const groq = form.elements.groqApiKey.value.trim();
+  if (form.elements.clearGroq.checked) payload.groqApiKey = '';
+  else if (groq) payload.groqApiKey = groq;
+
+  submitBtn.disabled = true;
+  try {
+    const res = await apiJSON('/api/config', 'POST', payload);
+    toast(res.message || 'Settings saved', 'success');
+    if (payload.screenshotFolder && res.config && res.config.folderExists === false) {
+      toast('Heads up: that folder was not found on disk.', 'error', 6000);
     }
-    
-    renderApp();
-  } catch (error) {
-    showToast('Error', 'Failed to delete job entry.', 'danger');
-    console.error(error);
+    closeModal($('#settings-modal'));
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, 'error');
+  } finally {
+    submitBtn.disabled = false;
   }
 }
+
+/* ------------------------------------------------------------
+   Scan + upload
+   ------------------------------------------------------------ */
 
 async function triggerScan() {
-  DOM.btnScan.disabled = true;
-  DOM.btnScan.querySelector('i').classList.add('spin-animation');
-  
+  const btn = $('#btn-scan');
+  btn.disabled = true;
   try {
-    const response = await fetch(API_SCAN, { method: 'POST' });
-    if (!response.ok) {
-      const data = await response.json();
-      throw new Error(data.error || 'Scan failed');
-    }
-    
-    const data = await response.json();
-    showToast('Scan Initiated', data.message, 'success');
-    
-    // Refresh jobs after a short delay to fetch new items
-    setTimeout(fetchJobs, 2000);
-    // Poll again after 6 seconds to capture processed outputs
-    setTimeout(fetchJobs, 6000);
-  } catch (error) {
-    showToast('Scan Failed', error.message, 'danger');
-    console.error(error);
+    const res = await apiJSON('/api/scan', 'POST', {});
+    toast(res.message || 'Scan started', 'success', 6000);
+    startPollWindow();
+  } catch (err) {
+    toast(`Scan failed: ${err.message}`, 'error', 6000);
   } finally {
-    DOM.btnScan.disabled = false;
-    DOM.btnScan.querySelector('i').classList.remove('spin-animation');
+    btn.disabled = false;
   }
 }
 
-// ==========================================
-// Rendering Pipeline
-// ==========================================
-
-function renderApp() {
-  updateMetrics();
-  
-  // Render views based on activeView
-  if (state.activeView === 'dashboard') {
-    renderDashboard();
-  } else if (state.activeView === 'kanban') {
-    renderKanban();
-  } else if (state.activeView === 'list') {
-    renderList();
-  } else if (state.activeView === 'general') {
-    renderGeneralSS();
-  }
-  
-  // Refresh Lucide icons for dynamically created nodes
-  lucide.createIcons();
-}
-
-function updateStatusBadge() {
-  const badge = DOM.statusBadge;
-  const indicator = badge.querySelector('.status-indicator');
-  const label = badge.querySelector('.status-label');
-  
-  if (!state.config.hasApiKey) {
-    indicator.className = 'status-indicator danger';
-    label.textContent = 'API Key Missing';
-  } else if (!state.config.screenshotFolder) {
-    indicator.className = 'status-indicator warning';
-    label.textContent = 'Folder Not Watched';
-  } else {
-    indicator.className = 'status-indicator success';
-    label.textContent = 'Folder Connected';
-  }
-}
-
-function updateMetrics() {
-  const jobsOnly = state.jobs.filter(j => j.isJobPosting !== false);
-  const totals = {
-    all: jobsOnly.length,
-    toApply: jobsOnly.filter(j => j.status === 'To Apply').length,
-    applied: jobsOnly.filter(j => j.status === 'Applied').length,
-    interviewing: jobsOnly.filter(j => j.status === 'Interviewing').length,
-    offer: jobsOnly.filter(j => j.status === 'Offer').length,
-    rejected: jobsOnly.filter(j => j.status === 'Rejected').length
-  };
-
-  // Set counters
-  DOM.statTotal.textContent = totals.all;
-  DOM.statToApply.textContent = totals.toApply;
-  DOM.statApplied.textContent = totals.applied;
-  DOM.statInterviewing.textContent = totals.interviewing;
-  DOM.statOffers.textContent = totals.offer;
-
-  // Kanban column counters
-  DOM.countToApply.textContent = totals.toApply;
-  DOM.countApplied.textContent = totals.applied;
-  DOM.countInterviewing.textContent = totals.interviewing;
-  DOM.countOffer.textContent = totals.offer;
-  DOM.countRejected.textContent = totals.rejected;
-
-  // Funnel calculations
-  DOM.funnelValShortlisted.textContent = totals.all;
-  DOM.funnelValApplied.textContent = totals.applied;
-  DOM.funnelValInterview.textContent = totals.interviewing;
-  DOM.funnelValOffer.textContent = totals.offer;
-
-  if (totals.all > 0) {
-    const pctApplied = ((totals.applied + totals.interviewing + totals.offer + totals.rejected) / totals.all) * 100;
-    const pctInterview = ((totals.interviewing + totals.offer) / totals.all) * 100;
-    const pctOffer = (totals.offer / totals.all) * 100;
-    
-    DOM.funnelBarApplied.style.setProperty('--percent', `${pctApplied}%`);
-    DOM.funnelBarInterview.style.setProperty('--percent', `${pctInterview}%`);
-    DOM.funnelBarOffer.style.setProperty('--percent', `${pctOffer}%`);
-  } else {
-    DOM.funnelBarApplied.style.setProperty('--percent', '0%');
-    DOM.funnelBarInterview.style.setProperty('--percent', '0%');
-    DOM.funnelBarOffer.style.setProperty('--percent', '0%');
-  }
-}
-
-function getFilteredJobs() {
-  let list = state.jobs.filter(j => j.isJobPosting !== false);
-  
-  // Apply search query
-  if (state.searchQuery.trim() !== '') {
-    const q = state.searchQuery.toLowerCase();
-    list = list.filter(j => 
-      j.jobTitle.toLowerCase().includes(q) ||
-      j.company.toLowerCase().includes(q) ||
-      j.location.toLowerCase().includes(q) ||
-      j.descriptionSummary.toLowerCase().includes(q) ||
-      j.keyRequirements.some(req => req.toLowerCase().includes(q))
-    );
-  }
-
-  // Apply status filter
-  if (state.filterStatus !== 'All') {
-    list = list.filter(j => j.status === state.filterStatus);
-  }
-
-  // Apply sorting
-  list.sort((a, b) => {
-    if (state.sortKey === 'newest') {
-      return new Date(b.dateAdded) - new Date(a.dateAdded);
-    } else if (state.sortKey === 'oldest') {
-      return new Date(a.dateAdded) - new Date(b.dateAdded);
-    } else if (state.sortKey === 'company') {
-      return a.company.localeCompare(b.company);
-    } else if (state.sortKey === 'title') {
-      return a.jobTitle.localeCompare(b.jobTitle);
-    }
-    return 0;
-  });
-
-  return list;
-}
-
-function renderDashboard() {
-  const container = DOM.recentJobsList;
-  container.innerHTML = '';
-
-  const recent = state.jobs.slice(0, 5); // Take 5 newest entries
-  
-  if (recent.length === 0) {
-    container.innerHTML = `
-      <div class="empty-state">
-        <i data-lucide="folder-open"></i>
-        <p>No jobs added yet. Sync a folder or upload a screenshot to start.</p>
-      </div>`;
-    return;
-  }
-
-  recent.forEach(job => {
-    const dateFormatted = new Date(job.dateAdded).toLocaleDateString(undefined, { 
-      month: 'short', 
-      day: 'numeric' 
-    });
-
-    const isProcessing = job.jobTitle === 'Processing...';
-    let badgeClass = 'badge-to-apply';
-    if (job.status === 'Applied') badgeClass = 'badge-applied';
-    else if (job.status === 'Interviewing') badgeClass = 'badge-interviewing';
-    else if (job.status === 'Offer') badgeClass = 'badge-offer';
-    else if (job.status === 'Rejected') badgeClass = 'badge-rejected';
-
-    const card = document.createElement('div');
-    card.className = 'job-compact-card';
-    card.innerHTML = `
-      <div class="job-info-left">
-        <div class="job-icon-box">${job.company.substring(0, 1)}</div>
-        <div class="job-text-box">
-          <span class="job-title-line">${job.jobTitle}</span>
-          <span class="job-company-line">${job.company} &bull; ${job.location}</span>
-        </div>
-      </div>
-      <div class="job-meta-right">
-        <span class="badge ${isProcessing ? 'badge-processing' : badgeClass}">
-          ${isProcessing ? 'Reading...' : job.status}
-        </span>
-        <span class="date-text">${dateFormatted}</span>
-      </div>`;
-
-    card.addEventListener('click', () => openDrawer(job.id));
-    container.appendChild(card);
-  });
-}
-
-function renderKanban() {
-  // Clear columns
-  DOM.columnToApply.innerHTML = '';
-  DOM.columnApplied.innerHTML = '';
-  DOM.columnInterviewing.innerHTML = '';
-  DOM.columnOffer.innerHTML = '';
-  DOM.columnRejected.innerHTML = '';
-
-  const filtered = getFilteredJobs();
-
-  filtered.forEach(job => {
-    const card = document.createElement('div');
-    card.className = 'kanban-card';
-    card.draggable = true;
-    card.dataset.id = job.id;
-    
-    const isProcessing = job.jobTitle === 'Processing...';
-
-    card.innerHTML = `
-      <div class="k-company">${job.company}</div>
-      <h4 class="k-title">${job.jobTitle}</h4>
-      <div class="k-footer">
-        <span class="k-meta location"><i data-lucide="map-pin"></i> ${job.location}</span>
-        ${job.screenshotPath ? '<span class="k-meta" title="Has Screenshot"><i data-lucide="image"></i></span>' : ''}
-      </div>`;
-
-    // Drag events
-    card.addEventListener('dragstart', (e) => {
-      e.dataTransfer.setData('text/plain', job.id);
-      card.classList.add('dragging');
-    });
-
-    card.addEventListener('dragend', () => {
-      card.classList.remove('dragging');
-    });
-
-    // Open drawer on click
-    card.addEventListener('click', () => openDrawer(job.id));
-
-    // Append to corresponding container
-    if (job.status === 'To Apply') DOM.columnToApply.appendChild(card);
-    else if (job.status === 'Applied') DOM.columnApplied.appendChild(card);
-    else if (job.status === 'Interviewing') DOM.columnInterviewing.appendChild(card);
-    else if (job.status === 'Offer') DOM.columnOffer.appendChild(card);
-    else if (job.status === 'Rejected') DOM.columnRejected.appendChild(card);
-  });
-
-  // Empty status placeholders
-  const columns = [
-    { el: DOM.columnToApply, label: 'To Apply' },
-    { el: DOM.columnApplied, label: 'Applied' },
-    { el: DOM.columnInterviewing, label: 'Interviewing' },
-    { el: DOM.columnOffer, label: 'Offer' },
-    { el: DOM.columnRejected, label: 'Rejected / Closed' }
-  ];
-
-  columns.forEach(col => {
-    if (col.el.children.length === 0) {
-      col.el.innerHTML = `
-        <div class="empty-state" style="padding: 24px 12px; font-size: 11px;">
-          <p>No jobs in ${col.label}</p>
-        </div>`;
-    }
-  });
-}
-
-function renderList() {
-  const tbody = DOM.jobsTableBody;
-  tbody.innerHTML = '';
-
-  const filtered = getFilteredJobs();
-
-  if (filtered.length === 0) {
-    tbody.innerHTML = `
-      <tr>
-        <td colspan="7" class="text-center" style="padding: 48px; text-align: center; color: var(--text-muted);">
-          <i data-lucide="inbox" style="width:36px; height:36px; opacity:0.1; margin-bottom:10px;"></i>
-          <p>No job postings match your filters.</p>
-        </td>
-      </tr>`;
-    return;
-  }
-
-  filtered.forEach(job => {
-    const tr = document.createElement('tr');
-    tr.dataset.id = job.id;
-
-    const dateFormatted = new Date(job.dateAdded).toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    });
-
-    const isProcessing = job.jobTitle === 'Processing...';
-    let badgeClass = 'badge-to-apply';
-    if (job.status === 'Applied') badgeClass = 'badge-applied';
-    else if (job.status === 'Interviewing') badgeClass = 'badge-interviewing';
-    else if (job.status === 'Offer') badgeClass = 'badge-offer';
-    else if (job.status === 'Rejected') badgeClass = 'badge-rejected';
-
-    tr.innerHTML = `
-      <td>
-        <div style="display:flex; align-items:center; gap:12px;">
-          <div class="job-icon-box" style="width:32px; height:32px; font-size:12px;">${job.company.substring(0, 1)}</div>
-          <div>
-            <div class="table-job-title">${job.jobTitle}</div>
-            <div class="table-job-company">${job.company}</div>
-          </div>
-        </div>
-      </td>
-      <td>${job.location}</td>
-      <td>${job.salary}</td>
-      <td>${job.source}</td>
-      <td>
-        <span class="badge ${isProcessing ? 'badge-processing' : badgeClass}">
-          ${isProcessing ? 'Reading...' : job.status}
-        </span>
-      </td>
-      <td>${dateFormatted}</td>
-      <td onclick="event.stopPropagation()">
-        <div class="action-menu">
-          <button class="btn btn-secondary btn-sm" onclick="openDrawer('${job.id}')">View</button>
-          <button class="btn btn-danger btn-sm" onclick="deleteJob('${job.id}')"><i data-lucide="trash-2" style="width:12px; height:12px;"></i></button>
-        </div>
-      </td>`;
-
-    tr.addEventListener('click', () => openDrawer(job.id));
-    tbody.appendChild(tr);
-  });
-}
-
-function renderGeneralSS() {
-  const container = DOM.generalSsGrid;
-  if (!container) return;
-  container.innerHTML = '';
-
-  const nonJobs = state.jobs.filter(j => j.isJobPosting === false);
-
-  if (nonJobs.length === 0) {
-    container.innerHTML = `
-      <div class="empty-state" style="grid-column: 1 / -1; padding: 80px 24px;">
-        <i data-lucide="image-off" style="width: 48px; height: 48px; opacity: 0.1; margin-bottom: 12px;"></i>
-        <p style="color: var(--text-muted);">No general screenshots detected yet.</p>
-        <p class="subtitle" style="font-size: 12px; margin-top: 4px;">General images like receipts, products, or chats synced from your folder will appear here.</p>
-      </div>`;
-    return;
-  }
-
-  nonJobs.forEach(item => {
-    const card = document.createElement('div');
-    card.className = 'general-ss-card';
-    
-    const dateFormatted = new Date(item.dateAdded).toLocaleDateString(undefined, {
-      month: 'short',
-      day: 'numeric'
-    });
-
-    const isProcessing = item.jobTitle === 'Processing...';
-
-    card.innerHTML = `
-      <div class="general-ss-thumb">
-        ${item.screenshotPath ? `<img src="${API_BASE}${item.screenshotPath}" alt="Screenshot">` : `<div class="no-screenshot-placeholder" style="position:static; transform:none; display:flex; height:100%;"><i data-lucide="image"></i></div>`}
-      </div>
-      <div class="general-ss-body">
-        <p class="general-ss-desc">${isProcessing ? 'Analyzing screenshot, please wait...' : (item.descriptionSummary || 'No summary extracted.')}</p>
-        <div class="general-ss-footer">
-          <span class="general-ss-date">${dateFormatted}</span>
-          <button class="btn-remove-file" title="Delete screenshot" onclick="event.stopPropagation(); deleteJob('${item.id}');">
-            <i data-lucide="trash-2" style="width: 14px; height: 14px;"></i>
-          </button>
-        </div>
-      </div>
-    `;
-
-    card.addEventListener('click', () => openDrawer(item.id));
-    container.appendChild(card);
-  });
-}
-
-// ==========================================
-// Details Drawer Handler
-// ==========================================
-
-function openDrawer(jobId) {
-  const job = state.jobs.find(j => j.id === jobId);
-  if (!job) return;
-
-  state.selectedJobId = jobId;
-  state.isScreenshotZoomed = false;
-  DOM.drawerScreenshotImg.classList.remove('zoomed');
-
-  // Populate drawer
-  DOM.drawerCompany.textContent = job.company;
-  DOM.drawerTitle.textContent = job.jobTitle;
-  DOM.drawerStatusSelect.value = job.status;
-  DOM.drawerLocation.textContent = job.location;
-  DOM.drawerSalary.textContent = job.salary;
-  DOM.drawerSource.textContent = job.source;
-  DOM.drawerNotes.value = job.notes || '';
-
-  // Show/Hide job specific fields in drawer
-  const isJob = job.isJobPosting !== false;
-  const statusBar = document.querySelector('.drawer-status-bar');
-  const metaGrid = document.querySelector('.meta-info-grid');
-  const reqsList = DOM.drawerRequirements;
-  const reqSection = reqsList.closest('.detail-section');
-  
-  if (statusBar) statusBar.style.display = isJob ? 'flex' : 'none';
-  if (metaGrid) {
-    const locationItem = DOM.drawerLocation.closest('.meta-item');
-    const salaryItem = DOM.drawerSalary.closest('.meta-item');
-    const sourceItem = DOM.drawerSource.closest('.meta-item');
-    if (locationItem) locationItem.style.display = isJob ? 'flex' : 'none';
-    if (salaryItem) salaryItem.style.display = isJob ? 'flex' : 'none';
-    if (sourceItem) sourceItem.style.display = isJob ? 'flex' : 'none';
-  }
-  if (reqSection) reqSection.style.display = isJob ? 'block' : 'none';
-
-  // Format date
-  const dateFormatted = new Date(job.dateAdded).toLocaleDateString(undefined, {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit'
-  });
-  DOM.drawerDate.textContent = dateFormatted;
-
-  // Job URL
-  if (job.url) {
-    DOM.drawerUrlSection.style.display = 'block';
-    DOM.drawerUrl.href = job.url;
-  } else {
-    DOM.drawerUrlSection.style.display = 'none';
-  }
-
-  // Summary
-  DOM.drawerSummary.textContent = job.descriptionSummary || 'No summary description extracted.';
-
-  // Requirements
-  reqsList.innerHTML = '';
-  if (job.keyRequirements && job.keyRequirements.length > 0) {
-    job.keyRequirements.forEach(req => {
-      const li = document.createElement('li');
-      li.textContent = req;
-      reqsList.appendChild(li);
-    });
-  } else {
-    reqsList.innerHTML = '<li style="list-style:none; color:var(--text-muted); margin-left:-20px;">No requirements extracted.</li>';
-  }
-
-  // Screenshot image
-  if (job.screenshotPath) {
-    DOM.drawerScreenshotImg.src = `${API_BASE}${job.screenshotPath}`;
-    DOM.drawerScreenshotImg.style.display = 'block';
-    DOM.noScreenshotMsg.style.display = 'none';
-    DOM.btnZoomScreenshot.style.display = 'flex';
-    DOM.tabScreenshotBtn.style.display = 'inline-block';
-  } else {
-    DOM.drawerScreenshotImg.src = '';
-    DOM.drawerScreenshotImg.style.display = 'none';
-    DOM.noScreenshotMsg.style.display = 'flex';
-    DOM.btnZoomScreenshot.style.display = 'none';
-    
-    // Hide screenshot tab button on small screens
-    DOM.tabScreenshotBtn.style.display = 'none';
-  }
-
-  // Activate details tab by default
-  switchDrawerTab('details');
-
-  // Open drawer
-  DOM.detailDrawerOverlay.classList.add('active');
-  DOM.detailDrawer.classList.add('active');
-  lucide.createIcons();
-}
-
-function closeDrawer() {
-  state.selectedJobId = null;
-  DOM.detailDrawerOverlay.classList.remove('active');
-  DOM.detailDrawer.classList.remove('active');
-}
-
-function switchDrawerTab(tabName) {
-  DOM.drawerTabs.forEach(tab => {
-    if (tab.dataset.tab === tabName) {
-      tab.classList.add('active');
-    } else {
-      tab.classList.remove('active');
-    }
-  });
-
-  if (tabName === 'details') {
-    DOM.drawerTabDetails.classList.add('active');
-    DOM.drawerTabScreenshot.classList.remove('active');
-    DOM.detailDrawer.classList.remove('show-screenshot');
-  } else {
-    DOM.drawerTabDetails.classList.remove('active');
-    DOM.drawerTabScreenshot.classList.add('active');
-    DOM.detailDrawer.classList.add('show-screenshot');
-  }
-}
-
-// ==========================================
-// Toast & Utility Elements
-// ==========================================
-
-let toastTimeout = null;
-
-function showToast(title, message, type = 'primary') {
-  if (toastTimeout) {
-    clearTimeout(toastTimeout);
-  }
-
-  DOM.toastTitle.textContent = title;
-  DOM.toastMessage.textContent = message;
-  
-  // Icon styling
-  let iconName = 'info';
-  let borderStyle = 'var(--primary)';
-  
-  if (type === 'success') {
-    iconName = 'check-circle-2';
-    borderStyle = 'var(--color-interviewing)';
-    DOM.toastIconWrapper.style.color = 'var(--color-interviewing)';
-  } else if (type === 'danger') {
-    iconName = 'alert-triangle';
-    borderStyle = 'var(--color-rejected)';
-    DOM.toastIconWrapper.style.color = 'var(--color-rejected)';
-  } else if (type === 'warning') {
-    iconName = 'alert-circle';
-    borderStyle = 'var(--color-applied)';
-    DOM.toastIconWrapper.style.color = 'var(--color-applied)';
-  } else {
-    DOM.toastIconWrapper.style.color = 'var(--primary)';
-  }
-  
-  DOM.toastIconWrapper.innerHTML = `<i data-lucide="${iconName}"></i>`;
-  DOM.toastNotification.style.borderLeftColor = borderStyle;
-  
-  lucide.createIcons();
-  
-  DOM.toastNotification.classList.add('active');
-  
-  toastTimeout = setTimeout(() => {
-    DOM.toastNotification.classList.remove('active');
-  }, 4500);
-}
-
-function triggerConfetti() {
-  if (typeof confetti === 'function') {
-    const duration = 3 * 1000;
-    const end = Date.now() + duration;
-
-    (function frame() {
-      confetti({
-        particleCount: 3,
-        angle: 60,
-        spread: 55,
-        origin: { x: 0 },
-        colors: ['#6366f1', '#a5b4fc', '#10b981']
-      });
-      confetti({
-        particleCount: 3,
-        angle: 120,
-        spread: 55,
-        origin: { x: 1 },
-        colors: ['#6366f1', '#a5b4fc', '#10b981']
-      });
-
-      if (Date.now() < end) {
-        requestAnimationFrame(frame);
-      }
-    }());
-  }
-}
-
-// Global functions exposed to inline html events
-window.openDrawer = openDrawer;
-window.deleteJob = deleteJob;
-
-// ==========================================
-// Event Listeners Initialization
-// ==========================================
-
-function initEvents() {
-  // Navigation Router
-  DOM.navItems.forEach(item => {
-    item.addEventListener('click', () => {
-      const view = item.dataset.view;
-      
-      // Update sidebar visual active state
-      DOM.navItems.forEach(i => i.classList.remove('active'));
-      item.classList.add('active');
-      
-      // Toggle view layouts
-      DOM.views.forEach(v => {
-        if (v.id === `view-${view}`) {
-          v.classList.add('active');
-        } else {
-          v.classList.remove('active');
-        }
-      });
-      
-      state.activeView = view;
-      renderApp();
-    });
-  });
-
-  // Search filter
-  DOM.searchInput.addEventListener('input', (e) => {
-    state.searchQuery = e.target.value;
-    renderApp();
-  });
-
-  // Folder scanning
-  DOM.btnScan.addEventListener('click', triggerScan);
-
-  // Status/Sort filter dropdowns on List View
-  DOM.filterStatus.addEventListener('change', (e) => {
-    state.filterStatus = e.target.value;
-    renderApp();
-  });
-
-  DOM.filterSort.addEventListener('change', (e) => {
-    state.sortKey = e.target.value;
-    renderApp();
-  });
-
-  // Drawer events
-  DOM.btnCloseDrawer.addEventListener('click', closeDrawer);
-  DOM.detailDrawerOverlay.addEventListener('click', closeDrawer);
-
-  DOM.drawerStatusSelect.addEventListener('change', (e) => {
-    if (state.selectedJobId) {
-      updateJobStatus(state.selectedJobId, e.target.value);
-    }
-  });
-
-  DOM.btnSaveNotes.addEventListener('click', () => {
-    if (state.selectedJobId) {
-      saveJobNotes(state.selectedJobId, DOM.drawerNotes.value);
-    }
-  });
-
-  DOM.btnDeleteJob.addEventListener('click', () => {
-    if (state.selectedJobId) {
-      deleteJob(state.selectedJobId);
-    }
-  });
-
-  // Zoom image toggle in drawer
-  DOM.btnZoomScreenshot.addEventListener('click', () => {
-    state.isScreenshotZoomed = !state.isScreenshotZoomed;
-    DOM.drawerScreenshotImg.classList.toggle('zoomed', state.isScreenshotZoomed);
-    DOM.btnZoomScreenshot.innerHTML = state.isScreenshotZoomed 
-      ? '<i data-lucide="zoom-out"></i>' 
-      : '<i data-lucide="zoom-in"></i>';
-    lucide.createIcons();
-  });
-
-  DOM.drawerScreenshotImg.addEventListener('click', () => {
-    state.isScreenshotZoomed = !state.isScreenshotZoomed;
-    DOM.drawerScreenshotImg.classList.toggle('zoomed', state.isScreenshotZoomed);
-    DOM.btnZoomScreenshot.innerHTML = state.isScreenshotZoomed 
-      ? '<i data-lucide="zoom-out"></i>' 
-      : '<i data-lucide="zoom-in"></i>';
-    lucide.createIcons();
-  });
-
-  // Drawer Tabs for responsive design
-  DOM.drawerTabs.forEach(tab => {
-    tab.addEventListener('click', () => {
-      switchDrawerTab(tab.dataset.tab);
-    });
-  });
-
-  // Settings Save - API Key
-  DOM.settingsApiForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const key = DOM.inputApiKey.value.trim();
-    if (key !== '') {
-      saveConfig({ geminiApiKey: key });
-    } else {
-      showToast('Warning', 'Gemini API Key cannot be empty.', 'warning');
-    }
-  });
-
-  // Settings Save - Groq Key
-  DOM.settingsGroqForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const key = DOM.inputGroqKey.value.trim();
-    if (key !== '') {
-      saveConfig({ groqApiKey: key });
-    } else {
-      showToast('Warning', 'Groq API Key cannot be empty.', 'warning');
-    }
-  });
-
-  // Settings Save - Folder Path
-  DOM.settingsWatcherForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const folderPath = DOM.inputFolderPath.value.trim();
-    saveConfig({ screenshotFolder: folderPath });
-  });
-
-  // Toggle API Key visibility
-  DOM.toggleKeyVisibility.addEventListener('click', () => {
-    const type = DOM.inputApiKey.type === 'password' ? 'text' : 'password';
-    DOM.inputApiKey.type = type;
-    DOM.toggleKeyVisibility.innerHTML = type === 'password' 
-      ? '<i data-lucide="eye"></i>' 
-      : '<i data-lucide="eye-off"></i>';
-    lucide.createIcons();
-  });
-
-  // Toggle Groq Key visibility
-  DOM.toggleGroqVisibility.addEventListener('click', () => {
-    const type = DOM.inputGroqKey.type === 'password' ? 'text' : 'password';
-    DOM.inputGroqKey.type = type;
-    DOM.toggleGroqVisibility.innerHTML = type === 'password' 
-      ? '<i data-lucide="eye"></i>' 
-      : '<i data-lucide="eye-off"></i>';
-    lucide.createIcons();
-  });
-
-  // Kanban Column Drag Over drop target setup
-  DOM.kanbanColumns.forEach(column => {
-    column.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      column.classList.add('dragover');
-    });
-
-    column.addEventListener('dragleave', () => {
-      column.classList.remove('dragover');
-    });
-
-    column.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      column.classList.remove('dragover');
-      const jobId = e.dataTransfer.getData('text/plain');
-      const newStatus = column.dataset.status;
-      
-      if (jobId && newStatus) {
-        // Move element physically while waiting for API to respond quickly
-        const card = document.querySelector(`.kanban-card[data-id="${jobId}"]`);
-        if (card) {
-          const targetCol = column.querySelector('.column-cards');
-          targetCol.appendChild(card);
-        }
-        await updateJobStatus(jobId, newStatus);
-      }
-    });
-  });
-
-  // ==========================================
-  // Upload Modal Controllers
-  // ==========================================
-  
-  DOM.btnUploadTrigger.addEventListener('click', () => {
-    DOM.uploadModal.classList.add('active');
-  });
-
-  const closeUploadModal = () => {
-    DOM.uploadModal.classList.remove('active');
-    DOM.inputScreenshotFile.value = '';
-    DOM.selectedFileInfo.style.display = 'none';
-    DOM.dragDropArea.style.display = 'flex';
-    DOM.btnSubmitUpload.disabled = true;
-  };
-
-  DOM.btnCloseUploadModal.addEventListener('click', closeUploadModal);
-  DOM.btnCancelUpload.addEventListener('click', closeUploadModal);
-  DOM.btnRemoveSelectedFile.addEventListener('click', () => {
-    DOM.inputScreenshotFile.value = '';
-    DOM.selectedFileInfo.style.display = 'none';
-    DOM.dragDropArea.style.display = 'flex';
-    DOM.btnSubmitUpload.disabled = true;
-  });
-
-  DOM.dragDropArea.addEventListener('click', () => {
-    DOM.inputScreenshotFile.click();
-  });
-
-  // Drag-and-drop file upload
-  DOM.dragDropArea.addEventListener('dragover', (e) => {
-    e.preventDefault();
-    DOM.dragDropArea.classList.add('dragover');
-  });
-
-  DOM.dragDropArea.addEventListener('dragleave', () => {
-    DOM.dragDropArea.classList.remove('dragover');
-  });
-
-  DOM.dragDropArea.addEventListener('drop', (e) => {
-    e.preventDefault();
-    DOM.dragDropArea.classList.remove('dragover');
-    if (e.dataTransfer.files.length > 0) {
-      handleFileSelected(e.dataTransfer.files[0]);
-    }
-  });
-
-  DOM.inputScreenshotFile.addEventListener('change', (e) => {
-    if (e.target.files.length > 0) {
-      handleFileSelected(e.target.files[0]);
-    }
-  });
-
-  function handleFileSelected(file) {
-    if (!file.type.startsWith('image/')) {
-      showToast('Invalid File', 'Please select an image file (PNG, JPG, WebP).', 'warning');
-      return;
-    }
-    
-    DOM.selectedFileName.textContent = file.name;
-    DOM.dragDropArea.style.display = 'none';
-    DOM.selectedFileInfo.style.display = 'flex';
-    DOM.btnSubmitUpload.disabled = false;
-  }
-
-  DOM.uploadScreenshotForm.addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const file = DOM.inputScreenshotFile.files[0];
-    if (!file) return;
-
-    DOM.btnSubmitUpload.disabled = true;
-    DOM.btnSubmitUpload.innerHTML = '<span class="spin-animation" style="display:inline-block;">&orarr;</span> Uploading...';
-
-    const formData = new FormData();
-    formData.append('screenshot', file);
-
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/') || f.name);
+  if (files.length === 0) return;
+
+  const btn = $('#btn-upload');
+  btn.disabled = true;
+  let ok = 0;
+  for (const file of files) {
     try {
-      const response = await fetch(API_UPLOAD, {
-        method: 'POST',
-        body: formData
-      });
-
-      if (!response.ok) throw new Error('Upload failed');
-      
-      showToast('Upload Successful', 'Screenshot uploaded and processing started.', 'success');
-      closeUploadModal();
-      
-      // Immediately reload jobs to show the loading placeholder
-      await fetchJobs();
-      
-      // Poll jobs to get updated details
-      setTimeout(fetchJobs, 2000);
-      setTimeout(fetchJobs, 5000);
+      const fd = new FormData();
+      fd.append('screenshot', file);
+      await api('/api/upload', { method: 'POST', body: fd });
+      ok++;
     } catch (err) {
-      showToast('Error', 'Failed to upload screenshot.', 'danger');
-      console.error(err);
-    } finally {
-      DOM.btnSubmitUpload.innerHTML = 'Upload and Parse';
-      DOM.btnSubmitUpload.disabled = false;
+      toast(`Upload failed for ${file.name}: ${err.message}`, 'error');
+    }
+  }
+  btn.disabled = false;
+
+  if (ok > 0) {
+    toast(ok === 1
+      ? 'Screenshot uploaded — parsing in the background.'
+      : `${ok} screenshots uploaded — parsing in the background.`, 'success');
+    await loadJobs({ silent: true }); // show placeholders immediately
+    startPollWindow();
+  }
+}
+
+/* ------------------------------------------------------------
+   Drag & drop upload (nice-to-have)
+   ------------------------------------------------------------ */
+
+function wireDragAndDrop() {
+  const overlay = $('#drop-overlay');
+  let depth = 0; // dragenter/leave fire per nested element
+
+  window.addEventListener('dragenter', (e) => {
+    if (e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files')) {
+      depth++;
+      overlay.hidden = false;
     }
   });
-
-  // ==========================================
-  // Manual Add Modal Controllers
-  // ==========================================
-
-  DOM.btnManualAddTrigger.addEventListener('click', () => {
-    DOM.manualAddModal.classList.add('active');
+  window.addEventListener('dragleave', () => {
+    depth = Math.max(0, depth - 1);
+    if (depth === 0) overlay.hidden = true;
   });
-
-  const closeManualModal = () => {
-    DOM.manualAddModal.classList.remove('active');
-    DOM.manualAddForm.reset();
-  };
-
-  DOM.btnCloseManualModal.addEventListener('click', closeManualModal);
-  DOM.btnCancelManual.addEventListener('click', closeManualModal);
-
-  DOM.manualAddForm.addEventListener('submit', async (e) => {
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => {
     e.preventDefault();
-    
-    const requirementsRaw = document.getElementById('manual-requirements').value;
-    const requirements = requirementsRaw 
-      ? requirementsRaw.split(',').map(r => r.trim()).filter(r => r !== '') 
-      : [];
-
-    const jobData = {
-      jobTitle: document.getElementById('manual-title').value,
-      company: document.getElementById('manual-company').value,
-      location: document.getElementById('manual-location').value || 'Unknown Location',
-      salary: document.getElementById('manual-salary').value || 'Not specified',
-      url: document.getElementById('manual-url').value || null,
-      source: document.getElementById('manual-source').value || 'Manual Entry',
-      descriptionSummary: document.getElementById('manual-summary').value || '',
-      keyRequirements: requirements,
-      status: document.getElementById('manual-status').value,
-      notes: ''
-    };
-
-    try {
-      const response = await fetch(`${API_JOBS}/manual`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(jobData)
-      });
-
-      if (!response.ok) throw new Error('Failed to save job');
-
-      showToast('Job Saved', 'Manual job entry added to pipeline.', 'success');
-      closeManualModal();
-      await fetchJobs();
-    } catch (err) {
-      showToast('Error', 'Failed to save job manually.', 'danger');
-      console.error(err);
-    }
+    depth = 0;
+    overlay.hidden = true;
+    if (e.dataTransfer && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
   });
 }
 
-// Start application
-async function init() {
-  initEvents();
-  await fetchConfig();
-  await fetchJobs();
+/* ------------------------------------------------------------
+   Boot
+   ------------------------------------------------------------ */
+
+function init() {
+  // Modals
+  wireModal($('#job-modal'));
+  wireModal($('#settings-modal'));
+  wireModal($('#confirm-modal'));
+
+  // Header actions
+  $('#btn-add').addEventListener('click', () => openJobModal());
+  $('#btn-settings').addEventListener('click', openSettings);
+  $('#btn-scan').addEventListener('click', triggerScan);
+  $('#btn-upload').addEventListener('click', () => $('#file-input').click());
+  $('#file-input').addEventListener('change', (e) => {
+    uploadFiles(e.target.files);
+    e.target.value = ''; // allow re-selecting the same file
+  });
+
+  // Empty-state "Settings" shortcut
+  for (const btn of document.querySelectorAll('[data-open-settings]')) {
+    btn.addEventListener('click', openSettings);
+  }
+
+  // Forms
+  $('#job-form').addEventListener('submit', submitJobForm);
+  $('#settings-form').addEventListener('submit', submitSettings);
+
+  // Search (debounced lightly)
+  let searchTimer = null;
+  $('#search-input').addEventListener('input', (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.searchQuery = e.target.value;
+      renderJobs();
+    }, 120);
+  });
+
+  // Lightbox
+  $('.lightbox-close').addEventListener('click', closeLightbox);
+  $('#lightbox').addEventListener('click', (e) => {
+    if (e.target === $('#lightbox')) closeLightbox();
+  });
+
+  // Escape closes lightbox, then any open modal
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!$('#lightbox').hidden) { closeLightbox(); return; }
+    for (const id of ['#confirm-modal', '#job-modal', '#settings-modal']) {
+      const m = $(id);
+      if (!m.hidden) { closeModal(m); return; }
+    }
+  });
+
+  wireDragAndDrop();
+
+  // Initial load; if the server restarted mid-parse there may be
+  // placeholders — ensurePolling picks that up automatically.
+  loadJobs().then(ensurePolling);
 }
 
 document.addEventListener('DOMContentLoaded', init);
