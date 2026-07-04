@@ -15,6 +15,7 @@ const DATA_DIR = path.join(__dirname, 'data');
 const SCREENSHOTS_DIR = path.join(DATA_DIR, 'screenshots');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
+const PROCESSED_FILE = path.join(DATA_DIR, 'processed.json');
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -32,6 +33,12 @@ let config = {
 
 // Default jobs
 let jobs = [];
+
+// Ledger of source screenshots we've already ingested, keyed by "filename:size".
+// This is how we dedupe reliably: cloud sync rewrites file mtimes and re-emits
+// "add" events on remount, so a timestamp-based check is unreliable.
+let processedFiles = new Set();
+const fileKey = (name, size) => `${name}:${size}`;
 
 // Load config
 try {
@@ -55,6 +62,16 @@ try {
   console.error('Failed to load jobs database:', e);
 }
 
+// Load the processed-file ledger (which watched screenshots we've already ingested)
+try {
+  if (fs.existsSync(PROCESSED_FILE)) {
+    const saved = JSON.parse(fs.readFileSync(PROCESSED_FILE, 'utf8'));
+    if (Array.isArray(saved)) processedFiles = new Set(saved);
+  }
+} catch (e) {
+  console.error('Failed to load processed-file ledger:', e);
+}
+
 // Helper to save data
 const saveConfig = () => {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
@@ -62,6 +79,16 @@ const saveConfig = () => {
 
 const saveJobs = () => {
   fs.writeFileSync(JOBS_FILE, JSON.stringify(jobs, null, 2));
+};
+
+const saveProcessed = () => {
+  fs.writeFileSync(PROCESSED_FILE, JSON.stringify([...processedFiles], null, 2));
+};
+
+// Record that we've handled a source screenshot so it is never re-ingested.
+const markProcessed = (filePath, size) => {
+  processedFiles.add(fileKey(path.basename(filePath), size));
+  saveProcessed();
 };
 
 const app = express();
@@ -100,42 +127,58 @@ const startWatching = () => {
     return;
   }
 
+  // Seed the ledger with everything already in the folder so the watcher only
+  // auto-imports screenshots that arrive AFTER startup. Without this, a Google
+  // Drive remount re-emits "add" for every existing file and would flood the
+  // tracker. The manual "Scan folder" endpoint still imports these on demand.
+  try {
+    for (const name of fs.readdirSync(folderToWatch)) {
+      try {
+        const st = fs.statSync(path.join(folderToWatch, name));
+        if (st.isFile()) processedFiles.add(fileKey(name, st.size));
+      } catch (e) { /* skip unreadable entries */ }
+    }
+    saveProcessed();
+  } catch (e) {
+    console.error('Failed to seed processed-file ledger:', e);
+  }
+
   console.log(`Starting to watch folder: ${folderToWatch}`);
   // Watch for new images
   watcher = chokidar.watch(folderToWatch, {
     ignored: /(^|[\/\\])\../, // ignore dotfiles
     persistent: true,
     ignoreInitial: true, // Only watch for new files added after start
-    depth: 0 // only watch root of folder to prevent recursive performance issues
+    depth: 0, // only watch root of folder to prevent recursive performance issues
+    awaitWriteFinish: {
+      // Wait for the file to stop growing before reading it. Cloud sync writes
+      // files incrementally, so this prevents processing a half-downloaded image.
+      stabilityThreshold: 2000,
+      pollInterval: 200
+    }
   });
 
   watcher.on('add', async (filePath) => {
     const ext = path.extname(filePath).toLowerCase();
     const imageExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.heic', '.heif'];
-    
-    if (imageExtensions.includes(ext)) {
-      try {
-        const stats = fs.statSync(filePath);
-        const ageMs = Date.now() - stats.mtimeMs;
-        
-        // If the file was modified more than 60 seconds ago, it is an existing file, not a new screenshot.
-        // Google Drive Desktop sync will create files on mount, triggering false "add" events for old files.
-        if (ageMs > 60000) {
-          return;
-        }
+    if (!imageExtensions.includes(ext)) return;
 
-        console.log(`New screenshot detected (age: ${Math.round(ageMs/1000)}s): ${filePath}`);
-        // Wait slightly to ensure the file is fully written/synced
-        setTimeout(async () => {
-          try {
-            await processScreenshot(filePath);
-          } catch (err) {
-            console.error(`Error processing file ${filePath}:`, err);
-          }
-        }, 1000);
-      } catch (err) {
-        console.error(`Error checking stats for ${filePath}:`, err);
+    try {
+      const stats = fs.statSync(filePath);
+      const key = fileKey(path.basename(filePath), stats.size);
+
+      // Dedupe on identity, not timestamp. If we've already ingested this exact
+      // file (or it was seeded at startup / re-added by a cloud remount), skip it.
+      if (processedFiles.has(key)) {
+        return;
       }
+      processedFiles.add(key);
+      saveProcessed();
+
+      console.log(`New screenshot detected: ${filePath}`);
+      await processScreenshot(filePath);
+    } catch (err) {
+      console.error(`Error processing file ${filePath}:`, err);
     }
   });
 };
@@ -313,6 +356,21 @@ Do not add any markup or markdown outside the JSON. Return only the JSON object.
       } else {
         throw geminiError;
       }
+    }
+
+    // Not a job posting? Drop it entirely — the tracker only holds jobs.
+    // The AI classifies general screenshots (payments, chats, memes, etc.) as
+    // isJobPosting=false; we remove the placeholder and delete the local copy
+    // so non-job screenshots never pollute the list or accumulate as orphans.
+    if (parsedData && parsedData.isJobPosting === false) {
+      const placeholderIndex = jobs.findIndex(j => j.id === newJobId);
+      if (placeholderIndex !== -1) {
+        jobs.splice(placeholderIndex, 1);
+        saveJobs();
+      }
+      try { fs.unlinkSync(localDestPath); } catch (e) { /* already gone */ }
+      console.log(`Skipped non-job screenshot: ${path.basename(filePath)}`);
+      return null;
     }
 
     // Update job details in database
@@ -560,6 +618,10 @@ app.post('/api/scan', async (req, res) => {
       for (const item of batchToProcess) {
         try {
           console.log(`Background processing scanned file: ${item.file}`);
+          // Mark in the ledger up front so the folder watcher won't also grab it.
+          try {
+            markProcessed(item.filePath, fs.statSync(item.filePath).size);
+          } catch (e) { /* stat may fail if file vanished; processing will handle it */ }
           await processScreenshot(item.filePath, item.file);
           // Wait 4.5 seconds to respect Gemini 15 RPM limit (15 req / 60 sec = 1 req every 4 seconds)
           await new Promise(resolve => setTimeout(resolve, 4500));
