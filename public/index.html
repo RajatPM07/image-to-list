@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>JobLens AI - Automated Job Screenshot Tracker</title>
+  <!-- Google Fonts: Inter and Outfit -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- CSS -->
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="dark-theme">
+  <div class="app-container">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <i data-lucide="scan-eye"></i>
+        </div>
+        <span class="brand-name">JobLens <span class="accent-text">AI</span></span>
+      </div>
+
+      <nav class="nav-menu">
+        <button class="nav-item active" data-view="dashboard" id="nav-dashboard">
+          <i data-lucide="layout-dashboard"></i>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" data-view="kanban" id="nav-kanban">
+          <i data-lucide="kanban-square"></i>
+          <span>Kanban Board</span>
+        </button>
+        <button class="nav-item" data-view="list" id="nav-list">
+          <i data-lucide="list-filter"></i>
+          <span>Job List</span>
+        </button>
+        <button class="nav-item" data-view="general" id="nav-general">
+          <i data-lucide="image"></i>
+          <span>General SS</span>
+        </button>
+        <button class="nav-item" data-view="settings" id="nav-settings">
+          <i data-lucide="settings"></i>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="connection-status" id="status-badge">
+          <div class="status-indicator warning"></div>
+          <span class="status-label">API Key Missing</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <main class="main-content">
+      <!-- Top Action Bar -->
+      <header class="top-bar">
+        <div class="search-container">
+          <i data-lucide="search" class="search-icon"></i>
+          <input type="text" id="search-input" placeholder="Search by job title, company, or skills...">
+        </div>
+        <div class="actions-group">
+          <button class="btn btn-secondary" id="btn-scan" title="Scan screenshot folder for new files">
+            <i data-lucide="refresh-cw"></i>
+            <span>Scan Folder</span>
+          </button>
+          <button class="btn btn-primary" id="btn-upload-trigger">
+            <i data-lucide="upload-cloud"></i>
+            <span>Upload Screenshot</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- View Containers -->
+      <div class="view-panel">
+        
+        <!-- DASHBOARD VIEW -->
+        <section id="view-dashboard" class="app-view active">
+          <div class="welcome-header">
+            <h1>Welcome Back</h1>
+            <p class="subtitle">Here's an overview of your job application pipeline.</p>
+          </div>
+
+          <!-- Stats Grid -->
+          <div class="stats-grid">
+            <div class="stat-card total">
+              <div class="stat-icon"><i data-lucide="briefcase"></i></div>
+              <div class="stat-details">
+                <span class="stat-title">Total Shortlisted</span>
+                <span class="stat-value" id="stat-total">0</span>
+              </div>
+            </div>
+            <div class="stat-card pending">
+              <div class="stat-icon"><i data-lucide="clock"></i></div>
+              <div class="stat-details">
+                <span class="stat-title">To Apply</span>
+                <span class="stat-value" id="stat-to-apply">0</span>
+              </div>
+            </div>
+            <div class="stat-card active-apps">
+              <div class="stat-icon"><i data-lucide="send"></i></div>
+              <div class="stat-details">
+                <span class="stat-title">Applied</span>
+                <span class="stat-value" id="stat-applied">0</span>
+              </div>
+            </div>
+            <div class="stat-card interviewing">
+              <div class="stat-icon"><i data-lucide="calendar"></i></div>
+              <div class="stat-details">
+                <span class="stat-title">Interviewing</span>
+                <span class="stat-value" id="stat-interviewing">0</span>
+              </div>
+            </div>
+            <div class="stat-card offer">
+              <div class="stat-icon"><i data-lucide="party-popper"></i></div>
+              <div class="stat-details">
+                <span class="stat-title">Offers</span>
+                <span class="stat-value" id="stat-offers">0</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="dashboard-sections">
+            <!-- Recent Activity -->
+            <div class="dashboard-panel recent-activity">
+              <h2>Recent Shortlists</h2>
+              <div class="recent-list" id="recent-jobs-list">
+                <!-- Javascript will populate this -->
+                <div class="empty-state">
+                  <i data-lucide="folder-open"></i>
+                  <p>No jobs added yet. Sync a folder or upload a screenshot to start.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Conversion funnel visual -->
+            <div class="dashboard-panel funnel-panel">
+              <h2>Pipeline Health</h2>
+              <div class="funnel-chart">
+                <div class="funnel-bar" style="--percent: 100%">
+                  <span class="label">Shortlisted</span>
+                  <span class="value" id="funnel-val-shortlisted">0</span>
+                </div>
+                <div class="funnel-bar" style="--percent: 0%" id="funnel-bar-applied">
+                  <span class="label">Applied</span>
+                  <span class="value" id="funnel-val-applied">0</span>
+                </div>
+                <div class="funnel-bar" style="--percent: 0%" id="funnel-bar-interview">
+                  <span class="label">Interviewing</span>
+                  <span class="value" id="funnel-val-interview">0</span>
+                </div>
+                <div class="funnel-bar" style="--percent: 0%" id="funnel-bar-offer">
+                  <span class="label">Offers Received</span>
+                  <span class="value" id="funnel-val-offer">0</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- KANBAN VIEW -->
+        <section id="view-kanban" class="app-view">
+          <div class="kanban-header">
+            <h2>Kanban Board</h2>
+            <p class="subtitle">Drag/click status options to move jobs through the pipeline.</p>
+          </div>
+          <div class="kanban-board">
+            <!-- To Apply Column -->
+            <div class="kanban-column" data-status="To Apply">
+              <div class="column-header">
+                <h3>To Apply</h3>
+                <span class="count-tag" id="count-to-apply">0</span>
+              </div>
+              <div class="column-cards" id="column-to-apply"></div>
+            </div>
+            
+            <!-- Applied Column -->
+            <div class="kanban-column" data-status="Applied">
+              <div class="column-header">
+                <h3>Applied</h3>
+                <span class="count-tag" id="count-applied">0</span>
+              </div>
+              <div class="column-cards" id="column-applied"></div>
+            </div>
+
+            <!-- Interviewing Column -->
+            <div class="kanban-column" data-status="Interviewing">
+              <div class="column-header">
+                <h3>Interviewing</h3>
+                <span class="count-tag" id="count-interviewing">0</span>
+              </div>
+              <div class="column-cards" id="column-interviewing"></div>
+            </div>
+
+            <!-- Offer Column -->
+            <div class="kanban-column" data-status="Offer">
+              <div class="column-header">
+                <h3>Offer</h3>
+                <span class="count-tag" id="count-offer">0</span>
+              </div>
+              <div class="column-cards" id="column-offer"></div>
+            </div>
+
+            <!-- Rejected Column -->
+            <div class="kanban-column" data-status="Rejected">
+              <div class="column-header">
+                <h3>Rejected / Closed</h3>
+                <span class="count-tag" id="count-rejected">0</span>
+              </div>
+              <div class="column-cards" id="column-rejected"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- LIST VIEW -->
+        <section id="view-list" class="app-view">
+          <div class="list-view-header">
+            <div>
+              <h2>Shortlisted Jobs</h2>
+              <p class="subtitle">Search, filter, and review all extracted job postings.</p>
+            </div>
+            <div class="filter-controls">
+              <select id="filter-status" class="form-select">
+                <option value="All">All Statuses</option>
+                <option value="To Apply">To Apply</option>
+                <option value="Applied">Applied</option>
+                <option value="Interviewing">Interviewing</option>
+                <option value="Offer">Offer</option>
+                <option value="Rejected">Rejected</option>
+              </select>
+              <select id="filter-sort" class="form-select">
+                <option value="newest">Newest First</option>
+                <option value="oldest">Oldest First</option>
+                <option value="company">Company Name</option>
+                <option value="title">Job Title</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="table-container">
+            <table class="jobs-table">
+              <thead>
+                <tr>
+                  <th>Job Details</th>
+                  <th>Location</th>
+                  <th>Salary</th>
+                  <th>Source</th>
+                  <th>Status</th>
+                  <th>Date Shortlisted</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="jobs-table-body">
+                <!-- Javascript will populate this -->
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- GENERAL SCREENSHOTS VIEW -->
+        <section id="view-general" class="app-view">
+          <div class="list-view-header">
+            <div>
+              <h2>General Screenshots</h2>
+              <p class="subtitle">Screenshots captured that are not related to job postings.</p>
+            </div>
+          </div>
+          
+          <div class="general-ss-grid" id="general-ss-grid">
+            <!-- Dynamic grid of non-job screenshots -->
+          </div>
+        </section>
+
+        <!-- SETTINGS VIEW -->
+        <section id="view-settings" class="app-view">
+          <h2>Application Settings</h2>
+          <p class="subtitle">Connect your screenshot directory and configure the parsing engine.</p>
+
+          <div class="settings-grid">
+            <div class="settings-card">
+              <h3><i data-lucide="key-round"></i> Gemini AI Configuration</h3>
+              <p class="card-desc">Used to read screenshots and extract job title, company, requirements, and links automatically.</p>
+              
+              <form id="settings-api-form">
+                <div class="form-group">
+                  <label for="input-api-key">Gemini API Key</label>
+                  <div class="input-with-button">
+                    <input type="password" id="input-api-key" placeholder="Enter your AI Studio API key (AIzaSy...)">
+                    <button type="button" class="btn btn-icon-only" id="toggle-key-visibility">
+                      <i data-lucide="eye"></i>
+                    </button>
+                  </div>
+                  <span class="helper-text">You can get a free API Key from the <a href="https://aistudio.google.com/" target="_blank" rel="noopener noreferrer">Google AI Studio Console</a>.</span>
+                </div>
+                <button type="submit" class="btn btn-primary">Save API Key</button>
+              </form>
+            </div>
+
+            <div class="settings-card">
+              <h3><i data-lucide="zap"></i> Groq AI Fallback</h3>
+              <p class="card-desc">Automatically fall back to Llama 3.2 Vision when Gemini API hits rate limits (429).</p>
+              
+              <form id="settings-groq-form">
+                <div class="form-group">
+                  <label for="input-groq-key">Groq API Key</label>
+                  <div class="input-with-button">
+                    <input type="password" id="input-groq-key" placeholder="Enter your Groq API key (gsk_...)">
+                    <button type="button" class="btn btn-icon-only" id="toggle-groq-visibility">
+                      <i data-lucide="eye"></i>
+                    </button>
+                  </div>
+                  <span class="helper-text">You can get a free API Key from the <a href="https://console.groq.com/" target="_blank" rel="noopener noreferrer">Groq Developer Console</a>.</span>
+                </div>
+                <button type="submit" class="btn btn-primary">Save Groq Key</button>
+              </form>
+            </div>
+
+            <div class="settings-card">
+              <h3><i data-lucide="folder-sync"></i> Screenshot Directory Watcher</h3>
+              <p class="card-desc">Set the local folder synced with your Google Drive screenshots. The app will auto-process any new images placed in it.</p>
+              
+              <form id="settings-watcher-form">
+                <div class="form-group">
+                  <label for="input-folder-path">Local Screenshots Folder Path</label>
+                  <input type="text" id="input-folder-path" placeholder="e.g. /Users/rajat/Library/CloudStorage/GoogleDrive-email/My Drive/Job Screenshots">
+                  <span class="helper-text">Verify your Google Drive Desktop sync folder or select a local screenshot path.</span>
+                </div>
+                <button type="submit" class="btn btn-primary">Save Folder Path</button>
+              </form>
+            </div>
+
+            <div class="settings-card manual-entry-card">
+              <h3><i data-lucide="plus-circle"></i> Quick Add Job</h3>
+              <p class="card-desc">Don't have a screenshot? Manually log a job posting directly in your pipeline.</p>
+              <button class="btn btn-secondary" id="btn-manual-add-trigger">
+                <i data-lucide="plus"></i>
+                <span>Add Job Manually</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <!-- SLIDE-OVER DETAIL PANEL (DRAWER) -->
+  <div class="detail-drawer-overlay" id="detail-drawer-overlay"></div>
+  <aside class="detail-drawer" id="detail-drawer">
+    <div class="drawer-header">
+      <div class="drawer-header-title">
+        <span class="drawer-subtitle" id="drawer-company">Company Name</span>
+        <h2 id="drawer-title">Job Title</h2>
+      </div>
+      <button class="btn-close-drawer" id="btn-close-drawer">
+        <i data-lucide="x"></i>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Tab Controls for Mobile -->
+      <div class="drawer-tabs">
+        <button class="drawer-tab active" data-tab="details">Details</button>
+        <button class="drawer-tab" data-tab="screenshot" id="tab-screenshot-btn">Original Screenshot</button>
+      </div>
+
+      <div class="drawer-content-split">
+        <!-- Details Column -->
+        <div class="drawer-col details-tab-content active" id="drawer-tab-details">
+          <div class="drawer-status-bar">
+            <label for="drawer-status-select">Status</label>
+            <select id="drawer-status-select" class="form-select status-select-styled">
+              <option value="To Apply">To Apply</option>
+              <option value="Applied">Applied</option>
+              <option value="Interviewing">Interviewing</option>
+              <option value="Offer">Offer</option>
+              <option value="Rejected">Rejected</option>
+            </select>
+          </div>
+
+          <div class="meta-info-grid">
+            <div class="meta-item">
+              <span class="meta-label">Location</span>
+              <span class="meta-value" id="drawer-location">Unknown</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Salary</span>
+              <span class="meta-value" id="drawer-salary">Not specified</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Source</span>
+              <span class="meta-value" id="drawer-source">Screenshot</span>
+            </div>
+            <div class="meta-item">
+              <span class="meta-label">Date Added</span>
+              <span class="meta-value" id="drawer-date">Date</span>
+            </div>
+          </div>
+
+          <div class="detail-section" id="drawer-url-section">
+            <span class="section-label">Job URL</span>
+            <a href="#" target="_blank" id="drawer-url" class="btn btn-secondary btn-sm url-link">
+              <i data-lucide="external-link"></i>
+              <span>Go to Post</span>
+            </a>
+          </div>
+
+          <div class="detail-section">
+            <span class="section-label">Job Summary</span>
+            <p id="drawer-summary" class="summary-text">Summary text here...</p>
+          </div>
+
+          <div class="detail-section">
+            <span class="section-label">Key Requirements</span>
+            <ul id="drawer-requirements" class="requirements-list">
+              <!-- JS will inject list -->
+            </ul>
+          </div>
+
+          <div class="detail-section notes-section">
+            <span class="section-label">My Notes</span>
+            <textarea id="drawer-notes" placeholder="Add preparation notes, follow-up dates, contact info, or interview questions..."></textarea>
+            <button class="btn btn-primary btn-sm" id="btn-save-notes">Save Notes</button>
+          </div>
+
+          <div class="drawer-danger-zone">
+            <button class="btn btn-danger btn-sm" id="btn-delete-job">
+              <i data-lucide="trash-2"></i>
+              <span>Delete Job Entry</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Screenshot Column -->
+        <div class="drawer-col screenshot-tab-content" id="drawer-tab-screenshot">
+          <div class="screenshot-viewer">
+            <div class="screenshot-actions">
+              <span class="screenshot-title">Original Screenshot</span>
+              <button class="btn btn-icon-only btn-sm" id="btn-zoom-screenshot" title="Zoom in">
+                <i data-lucide="zoom-in"></i>
+              </button>
+            </div>
+            <div class="screenshot-img-container" id="screenshot-container">
+              <img src="" alt="Job post screenshot" id="drawer-screenshot-img">
+              <div class="no-screenshot-placeholder" id="no-screenshot-msg">
+                <i data-lucide="image-off"></i>
+                <p>No screenshot available for manual entries.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- UPLOAD MODAL -->
+  <div class="modal-overlay" id="upload-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Upload Job Screenshot</h3>
+        <button class="btn-close-modal" id="btn-close-upload-modal"><i data-lucide="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <form id="upload-screenshot-form">
+          <div class="drag-drop-zone" id="drag-drop-area">
+            <i data-lucide="upload-cloud" class="upload-icon"></i>
+            <p class="primary-text">Drag your screenshot file here, or <span class="highlight">browse</span></p>
+            <p class="secondary-text">Supports PNG, JPG, JPEG, WebP (Max 10MB)</p>
+            <input type="file" id="input-screenshot-file" accept="image/*" style="display: none;">
+          </div>
+          <div class="file-info-bar" id="selected-file-info" style="display: none;">
+            <i data-lucide="file-image" class="file-icon"></i>
+            <span class="file-name" id="selected-file-name">filename.png</span>
+            <button type="button" class="btn-remove-file" id="btn-remove-selected-file"><i data-lucide="trash-2"></i></button>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" id="btn-cancel-upload">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-upload" disabled>Upload and Parse</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- MANUAL ENTRY MODAL -->
+  <div class="modal-overlay" id="manual-add-modal">
+    <div class="modal-card modal-large">
+      <div class="modal-header">
+        <h3>Add Job Manually</h3>
+        <button class="btn-close-modal" id="btn-close-manual-modal"><i data-lucide="x"></i></button>
+      </div>
+      <div class="modal-body">
+        <form id="manual-add-form" class="grid-form">
+          <div class="form-group col-6">
+            <label for="manual-title">Job Title *</label>
+            <input type="text" id="manual-title" required placeholder="e.g. Senior Frontend Engineer">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-company">Company *</label>
+            <input type="text" id="manual-company" required placeholder="e.g. Google">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-location">Location</label>
+            <input type="text" id="manual-location" placeholder="e.g. San Francisco, CA (Hybrid)">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-salary">Salary Range</label>
+            <input type="text" id="manual-salary" placeholder="e.g. $140k - $180k">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-url">Job Post URL</label>
+            <input type="url" id="manual-url" placeholder="https://linkedin.com/jobs/...">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-source">Source Platform</label>
+            <input type="text" id="manual-source" placeholder="e.g. LinkedIn, Indeed, Referral">
+          </div>
+          <div class="form-group col-12">
+            <label for="manual-summary">Job Summary / Description</label>
+            <textarea id="manual-summary" rows="3" placeholder="Brief summary of the role..."></textarea>
+          </div>
+          <div class="form-group col-12">
+            <label for="manual-requirements">Key Requirements (comma-separated)</label>
+            <input type="text" id="manual-requirements" placeholder="React, Node.js, TypeScript, 5+ years experience">
+          </div>
+          <div class="form-group col-6">
+            <label for="manual-status">Initial Status</label>
+            <select id="manual-status" class="form-select">
+              <option value="To Apply">To Apply</option>
+              <option value="Applied">Applied</option>
+              <option value="Interviewing">Interviewing</option>
+              <option value="Offer">Offer</option>
+              <option value="Rejected">Rejected</option>
+            </select>
+          </div>
+          <div class="modal-actions col-12">
+            <button type="button" class="btn btn-secondary" id="btn-cancel-manual">Cancel</button>
+            <button type="submit" class="btn btn-primary">Save Job</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- CONFETTI / STATUS NOTIFICATION ELEMENT -->
+  <div class="toast-notification" id="toast-notification">
+    <div class="toast-icon" id="toast-icon-wrapper"><i data-lucide="info"></i></div>
+    <div class="toast-body">
+      <h4 id="toast-title">Notification</h4>
+      <p id="toast-message">Message text goes here.</p>
+    </div>
+  </div>
+
+  <!-- Canvas Confetti CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.6.0/dist/confetti.browser.min.js"></script>
+  <!-- Application JS -->
+  <script src="app.js"></script>
+</body>
+</html>
