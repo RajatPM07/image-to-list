@@ -6,12 +6,22 @@ import { fileURLToPath } from 'url';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import chokidar from 'chokidar';
 import multer from 'multer';
+import {
+  atomicWriteJSON,
+  loadJSONSafe,
+  sanitizeBasename,
+  fileKey,
+  ledgerShouldProcess,
+  removeNonJobPlaceholder
+} from './lib/store.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // Initialize folders programmatically
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.JOBLENS_DATA_DIR
+  ? path.resolve(process.env.JOBLENS_DATA_DIR)
+  : path.join(__dirname, 'data');
 const SCREENSHOTS_DIR = path.join(DATA_DIR, 'screenshots');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const JOBS_FILE = path.join(DATA_DIR, 'jobs.json');
@@ -25,64 +35,59 @@ if (!fs.existsSync(SCREENSHOTS_DIR)) {
 }
 
 // Default config
-let config = {
+const DEFAULT_CONFIG = {
   screenshotFolder: '',
   geminiApiKey: '',
   groqApiKey: ''
 };
 
 // Default jobs
-let jobs = [];
+const DEFAULT_JOBS = [];
 
 // Ledger of source screenshots we've already ingested, keyed by "filename:size".
 // This is how we dedupe reliably: cloud sync rewrites file mtimes and re-emits
 // "add" events on remount, so a timestamp-based check is unreliable.
 let processedFiles = new Set();
-const fileKey = (name, size) => `${name}:${size}`;
 
-// Load config
-try {
-  if (fs.existsSync(CONFIG_FILE)) {
-    config = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-  } else {
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+// Load config. A corrupt config.json is preserved as a .corrupt-*.json backup
+// rather than silently overwritten with defaults.
+let config = DEFAULT_CONFIG;
+{
+  const { data, corrupt } = loadJSONSafe(CONFIG_FILE, DEFAULT_CONFIG);
+  config = data;
+  if (!fs.existsSync(CONFIG_FILE) && !corrupt) {
+    atomicWriteJSON(CONFIG_FILE, config);
   }
-} catch (e) {
-  console.error('Failed to load config:', e);
 }
 
-// Load jobs
-try {
-  if (fs.existsSync(JOBS_FILE)) {
-    jobs = JSON.parse(fs.readFileSync(JOBS_FILE, 'utf8'));
-  } else {
-    fs.writeFileSync(JOBS_FILE, JSON.stringify(jobs, null, 2));
+// Load jobs. A corrupt jobs.json is preserved as a .corrupt-*.json backup and
+// logged loudly instead of silently starting from an empty list.
+let jobs = DEFAULT_JOBS;
+{
+  const { data, corrupt } = loadJSONSafe(JOBS_FILE, DEFAULT_JOBS);
+  jobs = data;
+  if (!fs.existsSync(JOBS_FILE) && !corrupt) {
+    atomicWriteJSON(JOBS_FILE, jobs);
   }
-} catch (e) {
-  console.error('Failed to load jobs database:', e);
 }
 
 // Load the processed-file ledger (which watched screenshots we've already ingested)
-try {
-  if (fs.existsSync(PROCESSED_FILE)) {
-    const saved = JSON.parse(fs.readFileSync(PROCESSED_FILE, 'utf8'));
-    if (Array.isArray(saved)) processedFiles = new Set(saved);
-  }
-} catch (e) {
-  console.error('Failed to load processed-file ledger:', e);
+{
+  const { data } = loadJSONSafe(PROCESSED_FILE, []);
+  if (Array.isArray(data)) processedFiles = new Set(data);
 }
 
 // Helper to save data
 const saveConfig = () => {
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+  atomicWriteJSON(CONFIG_FILE, config);
 };
 
 const saveJobs = () => {
-  fs.writeFileSync(JOBS_FILE, JSON.stringify(jobs, null, 2));
+  atomicWriteJSON(JOBS_FILE, jobs);
 };
 
 const saveProcessed = () => {
-  fs.writeFileSync(PROCESSED_FILE, JSON.stringify([...processedFiles], null, 2));
+  atomicWriteJSON(PROCESSED_FILE, [...processedFiles]);
 };
 
 // Record that we've handled a source screenshot so it is never re-ingested.
@@ -107,7 +112,8 @@ const storage = multer.diskStorage({
   },
   filename: (req, file, cb) => {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, uniqueSuffix + path.extname(file.originalname));
+    const safeOriginalName = sanitizeBasename(file.originalname);
+    cb(null, uniqueSuffix + path.extname(safeOriginalName));
   }
 });
 const upload = multer({ storage });
@@ -165,14 +171,13 @@ const startWatching = () => {
 
     try {
       const stats = fs.statSync(filePath);
-      const key = fileKey(path.basename(filePath), stats.size);
 
       // Dedupe on identity, not timestamp. If we've already ingested this exact
       // file (or it was seeded at startup / re-added by a cloud remount), skip it.
-      if (processedFiles.has(key)) {
+      const shouldProcess = ledgerShouldProcess(processedFiles, path.basename(filePath), stats.size);
+      if (!shouldProcess) {
         return;
       }
-      processedFiles.add(key);
       saveProcessed();
 
       console.log(`New screenshot detected: ${filePath}`);
@@ -191,8 +196,11 @@ async function processScreenshot(filePath, originalName = '') {
   const filename = path.basename(filePath);
   const ext = path.extname(filePath).toLowerCase();
   
-  // Create a unique local filename
-  const localFilename = `${Date.now()}-${originalName || filename}`;
+  // Create a unique local filename. Sanitize whichever raw name we were given
+  // (client-supplied originalName, or the on-disk filename) so no traversal
+  // or unexpected path segments ever reach the stored path.
+  const safeBaseName = sanitizeBasename(originalName || filename);
+  const localFilename = `${Date.now()}-${safeBaseName}`;
   const localDestPath = path.join(SCREENSHOTS_DIR, localFilename);
   
   // Copy screenshot to our local database storage
@@ -363,12 +371,10 @@ Do not add any markup or markdown outside the JSON. Return only the JSON object.
     // isJobPosting=false; we remove the placeholder and delete the local copy
     // so non-job screenshots never pollute the list or accumulate as orphans.
     if (parsedData && parsedData.isJobPosting === false) {
-      const placeholderIndex = jobs.findIndex(j => j.id === newJobId);
-      if (placeholderIndex !== -1) {
-        jobs.splice(placeholderIndex, 1);
+      const wasRemoved = removeNonJobPlaceholder(jobs, newJobId, localDestPath);
+      if (wasRemoved) {
         saveJobs();
       }
-      try { fs.unlinkSync(localDestPath); } catch (e) { /* already gone */ }
       console.log(`Skipped non-job screenshot: ${path.basename(filePath)}`);
       return null;
     }
@@ -643,8 +649,8 @@ app.post('/api/scan', async (req, res) => {
 // Handle server fallback ports
 const DEFAULT_PORT = 3000;
 const startServer = (port) => {
-  const server = app.listen(port, () => {
-    console.log(`Job Screenshot Tracker running at http://localhost:${port}`);
+  const server = app.listen(port, '127.0.0.1', () => {
+    console.log(`Job Screenshot Tracker running at http://127.0.0.1:${port}`);
   });
 
   server.on('error', (err) => {
